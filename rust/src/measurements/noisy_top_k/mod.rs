@@ -2,7 +2,9 @@ use crate::{
     core::{Function, Measure, Measurement, PrivacyMap},
     domains::{AtomDomain, VectorDomain},
     error::Fallible,
-    measures::{MaxDivergence, ZeroConcentratedDivergence},
+    measures::{
+        AccountingPreference, MaxDivergence, MultiDP, PrivacyGuarantee, ZeroConcentratedDivergence,
+    },
     metrics::LInfDistance,
     traits::{
         CastInternalRational, FiniteBounds, InfCast, InfDiv, InfMul, InfPowI, Number, ProductOrd,
@@ -45,7 +47,7 @@ mod test;
 /// # Arguments
 /// * `input_domain` - Domain of the input vector. Must be a non-nullable VectorDomain.
 /// * `input_metric` - Metric on the input domain. Must be LInfDistance
-/// * `output_measure` - One of `MaxDivergence` or `ZeroConcentratedDivergence`
+/// * `output_measure` - Privacy measure used for accounting. One of `MaxDivergence`, `ZeroConcentratedDivergence`, or `MultiDP` with an accounting preference.
 /// * `k` - Number of indices to select.
 /// * `scale` - Scale for the noise distribution.
 /// * `negate` - Set to true to return bottom k
@@ -87,14 +89,14 @@ where
     }
 
     let monotonic = input_metric.monotonic;
+    let replacement = output_measure.replacement()?;
+    let measure = output_measure.clone();
 
     Measurement::new(
         input_domain,
         input_metric,
         output_measure,
-        Function::new_fallible(move |x: &Vec<TIA>| {
-            noisy_top_k(x, scale, k, negate, MO::REPLACEMENT)
-        }),
+        Function::new_fallible(move |x: &Vec<TIA>| noisy_top_k(x, scale, k, negate, replacement)),
         PrivacyMap::new_fallible(move |d_in: &TIA| {
             // Translate a distance bound `d_in` wrt the $L_\infty$ metric to a distance bound wrt the range metric.
             //
@@ -113,55 +115,127 @@ where
                 return fallible!(InvalidDistance, "sensitivity ({d_in}) must be non-negative");
             }
 
-            if d_in.is_zero() {
-                return Ok(0.0);
-            }
-
-            if scale.is_zero() {
-                return Ok(f64::INFINITY);
-            }
-
-            MO::privacy_map(d_in, scale)?.inf_mul(&f64::inf_cast(k)?)
+            measure.privacy_map(d_in, scale, k)
         }),
     )
 }
 
-pub trait TopKMeasure: Measure<Distance = f64> + 'static {
-    /// # Proof Definition
-    /// If replacement is set, the function $f$ returns a sample from $\mathcal{M}_{EM}$ (as defined in MS2020 Definition 4),
-    /// otherwise returns a sample from $\mathcal{M}_{PF}$ (as defined in MS2020 Lemma 1),
-    /// $k$ times by peeling.
-    const REPLACEMENT: bool;
+#[bootstrap(
+    features("contrib"),
+    arguments(
+        output_measure(c_type = "AnyMeasure *", rust_type = b"null"),
+        negate(default = false),
+    ),
+    generics(MO(suppress), TIA(suppress))
+)]
+/// Report the indices selected by a private top-k mechanism.
+///
+/// This is an alias for [`make_noisy_top_k`] that makes the report-level API
+/// explicit while preserving the same accounting and distribution semantics.
+///
+/// # Arguments
+/// * `input_domain` - Domain of the input vector.
+/// * `input_metric` - Metric on the input domain.
+/// * `output_measure` - Privacy measure used for accounting.
+/// * `k` - Number of indices to select.
+/// * `scale` - Scale for the selection distribution.
+/// * `negate` - Set to true to report the bottom k indices.
+pub fn make_report_noisy_top_k<MO: TopKMeasure, TIA>(
+    input_domain: VectorDomain<AtomDomain<TIA>>,
+    input_metric: LInfDistance<TIA>,
+    output_measure: MO,
+    k: usize,
+    scale: f64,
+    negate: bool,
+) -> Fallible<Measurement<VectorDomain<AtomDomain<TIA>>, LInfDistance<TIA>, MO, Vec<usize>>>
+where
+    TIA: Number + CastInternalRational,
+    f64: InfCast<TIA> + InfCast<usize>,
+    FBig: TryFrom<TIA>,
+{
+    make_noisy_top_k(input_domain, input_metric, output_measure, k, scale, negate)
+}
 
-    /// Define
-    /// ```math
-    /// d_{\mathrm{Range}}(x, x') = max_{ij} |(x_i - x'_i) - (x_j - x'_j)|.
-    /// ```
-    ///
+pub trait TopKMeasure: Measure + 'static {
     /// # Proof Definition
-    /// For any $x, x'$ where $d_\mathrm{in} \ge d_\mathrm{Range}(x, x')$,
-    /// return $d_\mathrm{out} \ge D_\mathrm{self}(f(x), f(x'))$,
-    /// where $f(x) = \mathrm{noisy\_top\_k}(x=x, k=1, \mathrm{scale}=\mathrm{scale}, \mathrm{replacement}=\mathrm{Self::REPLACEMENT})$.
-    fn privacy_map(d_in: f64, scale: f64) -> Fallible<f64>;
+    /// Returns whether to sample with replacement (exponential mechanism)
+    /// or without replacement (permute-and-flip), or an error.
+    fn replacement(&self) -> Fallible<bool>;
+
+    /// # Proof Definition
+    /// For nonnegative range sensitivity d_in and scale, returns a valid
+    /// privacy bound for k peeling rounds of the mechanism selected by self.
+    fn privacy_map(&self, d_in: f64, scale: f64, k: usize) -> Fallible<Self::Distance>;
+}
+
+fn top_k_epsilon(d_in: f64, scale: f64, k: usize) -> Fallible<f64> {
+    if d_in.is_zero() {
+        return Ok(0.0);
+    }
+    if scale.is_zero() {
+        return Ok(f64::INFINITY);
+    }
+    d_in.inf_div(&scale)?.inf_mul(&f64::inf_cast(k)?)
+}
+
+fn top_k_rho(d_in: f64, scale: f64, k: usize) -> Fallible<f64> {
+    if d_in.is_zero() {
+        return Ok(0.0);
+    }
+    if scale.is_zero() {
+        return Ok(f64::INFINITY);
+    }
+    d_in.inf_div(&scale)?
+        .inf_powi(ibig!(2))?
+        .inf_div(&8.0)?
+        .inf_mul(&f64::inf_cast(k)?)
 }
 
 #[proven(proof_path = "measurements/noisy_top_k/TopKMeasure_MaxDivergence.tex")]
 impl TopKMeasure for MaxDivergence {
-    const REPLACEMENT: bool = false;
+    fn replacement(&self) -> Fallible<bool> {
+        Ok(false)
+    }
 
-    fn privacy_map(d_in: f64, scale: f64) -> Fallible<f64> {
-        // d_in / scale
-        d_in.inf_div(&scale)
+    fn privacy_map(&self, d_in: f64, scale: f64, k: usize) -> Fallible<f64> {
+        top_k_epsilon(d_in, scale, k)
     }
 }
 
 #[proven(proof_path = "measurements/noisy_top_k/TopKMeasure_ZeroConcentratedDivergence.tex")]
 impl TopKMeasure for ZeroConcentratedDivergence {
-    const REPLACEMENT: bool = true;
+    fn replacement(&self) -> Fallible<bool> {
+        Ok(true)
+    }
 
-    fn privacy_map(d_in: f64, scale: f64) -> Fallible<f64> {
-        // (d_in / scale)^2 / 8
-        d_in.inf_div(&scale)?.inf_powi(ibig!(2))?.inf_div(&8.0)
+    fn privacy_map(&self, d_in: f64, scale: f64, k: usize) -> Fallible<f64> {
+        top_k_rho(d_in, scale, k)
+    }
+}
+
+#[proven(proof_path = "measurements/noisy_top_k/TopKMeasure_MultiDP.tex")]
+impl TopKMeasure for MultiDP {
+    fn replacement(&self) -> Fallible<bool> {
+        match self.preference() {
+            AccountingPreference::PureDp => Ok(false),
+            AccountingPreference::Zcdp => Ok(true),
+            AccountingPreference::Auto => fallible!(
+                MakeMeasurement,
+                "accounting preference is required for MultiDP noisy selection"
+            ),
+        }
+    }
+
+    fn privacy_map(&self, d_in: f64, scale: f64, k: usize) -> Fallible<PrivacyGuarantee> {
+        if self.replacement()? {
+            PrivacyGuarantee::new().with_zCDP(top_k_rho(d_in, scale, k)?, 0.0)
+        } else {
+            let epsilon = top_k_epsilon(d_in, scale, k)?;
+            if epsilon.is_infinite() {
+                return Ok(PrivacyGuarantee::new());
+            }
+            PrivacyGuarantee::new().with_approx_dp(epsilon, 0.0)
+        }
     }
 }
 

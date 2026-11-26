@@ -9,7 +9,7 @@ use crate::{
         util::{c_bool, to_bool},
     },
     measurements::{TopKMeasure, make_noisy_top_k},
-    measures::{MaxDivergence, ZeroConcentratedDivergence},
+    measures::{MaxDivergence, MultiDP, ZeroConcentratedDivergence},
     metrics::LInfDistance,
     traits::{CastInternalRational, CheckNull, DistanceConstant, Number},
 };
@@ -51,17 +51,43 @@ pub extern "C" fn opendp_measurements__make_noisy_top_k(
             .clone();
         let input_metric = input_metric.downcast_ref::<LInfDistance<TIA>>()?.clone();
         let output_measure = output_measure.downcast_ref::<MO>()?.clone();
-        make_noisy_top_k::<MO, TIA>(input_domain, input_metric, output_measure, k, scale, negate)
-            .into_any()
+        make_noisy_top_k::<MO, TIA>(
+            input_domain,
+            input_metric,
+            output_measure,
+            k,
+            scale,
+            negate,
+        )
+        .into_any()
     }
 
     dispatch!(
         monomorphize,
         [
-            (MO, [MaxDivergence, ZeroConcentratedDivergence]),
+            (MO, [MaxDivergence, ZeroConcentratedDivergence, MultiDP]),
             (TIA_, [u32, u64, i32, i64, usize, f32, f64])
         ],
         (input_domain, input_metric, output_measure, k, scale, negate)
     )
     .into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn opendp_measurements__make_report_noisy_top_k(
+    input_domain: *const AnyDomain,
+    input_metric: *const AnyMetric,
+    output_measure: *const AnyMeasure,
+    k: u32,
+    scale: f64,
+    negate: c_bool,
+) -> FfiResult<*mut AnyMeasurement> {
+    opendp_measurements__make_noisy_top_k(
+        input_domain,
+        input_metric,
+        output_measure,
+        k,
+        scale,
+        negate,
+    )
 }
