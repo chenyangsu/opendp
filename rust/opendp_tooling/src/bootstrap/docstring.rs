@@ -290,7 +290,14 @@ fn parse_supporting_elements(ty: &Type) -> Result<Option<String>> {
                     .with_span(&ab.args));
                 }
 
-                let [input_domain, output_domain] = [&ab.args[0], &ab.args[1]];
+                // Generics are ordered as Function<TI, TO>,
+                // Transformation<DI, MI, DO, MO> and Measurement<DI, MI, MO, TO>
+                let [input_domain, output_domain] = match i {
+                    i if i == "Transformation" => [&ab.args[0], &ab.args[2]],
+                    i if i == "Measurement" => [&ab.args[0], &ab.args[3]],
+                    i if i == "Function" => [&ab.args[0], &ab.args[1]],
+                    _ => unreachable!(),
+                };
 
                 let input_label = match i {
                     i if i == "Transformation" => "Domain:",
@@ -318,7 +325,11 @@ fn parse_supporting_elements(ty: &Type) -> Result<Option<String>> {
                         i if i == "Measurement" => "Measure:",
                         _ => unreachable!(),
                     };
-                    let [input_metric, output_metmeas] = [&ab.args[2], &ab.args[3]];
+                    let [input_metric, output_metmeas] = match i {
+                        i if i == "Transformation" => [&ab.args[1], &ab.args[3]],
+                        i if i == "Measurement" => [&ab.args[1], &ab.args[2]],
+                        _ => unreachable!(),
+                    };
                     lines.extend([
                         format!("* Input Metric:   `{}`", pprint(input_metric)),
                         format!("* Output {} `{}`", output_distance, pprint(output_metmeas)),
