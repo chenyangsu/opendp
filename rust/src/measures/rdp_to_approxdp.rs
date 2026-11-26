@@ -146,7 +146,7 @@ pub(crate) fn rdp_epsilon0_on<S: DirectedTranscendental>(
 }
 
 /// Fixed-order Balle--Canonne bound without converting the log target to delta.
-fn rdp_epsilon0_log_on<S: DirectedTranscendental>(
+pub(super) fn rdp_epsilon0_log_on<S: DirectedTranscendental>(
     alpha: I<S>,
     gamma: I<S>,
     log_delta: I<S>,
